@@ -437,6 +437,74 @@ def _make_registry_stub_with_bindings(
 # T3-005 Scenario 1 — Empty env → registry fan-out (≥1 binding)
 # ---------------------------------------------------------------------------
 
+class WatcherSyncConcurrencySemaphoreTests(unittest.IsolatedAsyncioTestCase):
+    async def test_fan_out_sync_calls_share_semaphore_and_cancellation_releases_slot(self) -> None:
+        """Registry watchers must gate actual sync calls, not only their supervisor tasks."""
+        from backend.adapters.jobs.runtime import RuntimeJobAdapter
+        from backend.runtime.profiles import get_runtime_profile
+        from backend.db import file_watcher as watcher_module
+
+        class BlockingSyncEngine:
+            def __init__(self) -> None:
+                self.started: set[str] = set()
+                self.release = asyncio.Event()
+
+            async def sync_changed_files(self, project_id: str, *_args, **_kwargs) -> None:
+                self.started.add(project_id)
+                await self.release.wait()
+
+        sync = BlockingSyncEngine()
+        adapter = RuntimeJobAdapter(
+            profile=get_runtime_profile("worker-watch"),
+            ports=MagicMock(),
+            sync_engine=sync,
+        )
+        semaphore = asyncio.Semaphore(2)
+        adapter._watcher_sync_semaphore = semaphore
+        bindings = [_make_project_binding(_make_project(f"sync-{i}")) for i in range(3)]
+
+        async def _run_fan_out() -> None:
+            register = AsyncMock()
+            with patch.object(watcher_module.file_watcher_registry, "register", new=register):
+                await asyncio.gather(*(
+                    adapter._start_single_fan_out_watcher(
+                        binding=binding,
+                        semaphore=semaphore,
+                        supervisor_callback=lambda _task: None,
+                    )
+                    for binding in bindings
+                ))
+
+            # These are the sync engines actually given to the registry watchers.
+            calls = [
+                register.call_args_list[i].args[0]
+                for i in range(3)
+            ]
+            sync_calls = [
+                asyncio.create_task(engine.sync_changed_files(f"sync-{i}", []))
+                for i, engine in enumerate(calls)
+            ]
+            await asyncio.sleep(0.02)
+            initially_started = set(sync.started)
+            # Cancelling a dispatch must release its permit so the queued third
+            # project can proceed without waiting for the cancelled operation.
+            next(iter(sync_calls[:2])).cancel()
+            try:
+                await asyncio.wait_for(
+                    _wait_until(lambda: "sync-2" in sync.started), timeout=1
+                )
+            finally:
+                sync.release.set()
+                await asyncio.gather(*sync_calls, return_exceptions=True)
+            self.assertLessEqual(len(initially_started), 2)
+            self.assertIn("sync-2", sync.started)
+
+        async def _wait_until(predicate) -> None:
+            while not predicate():
+                await asyncio.sleep(0)
+
+        await _run_fan_out()
+
 class WatcherFanOutDefaultRegistryTests(unittest.TestCase):
     """S1: CCDASH_WORKER_WATCH_PROJECT_ID empty/unset → fan-out across all registry projects.
 
