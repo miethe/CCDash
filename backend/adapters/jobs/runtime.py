@@ -50,6 +50,21 @@ async def _await_bounded(awaitable: Any, timeout: float) -> bool:
     return False
 
 
+class _SemaphoreBoundSyncEngine:
+    """Proxy a sync engine so every watcher dispatch uses its shared permit."""
+
+    def __init__(self, sync_engine: Any, semaphore: asyncio.Semaphore) -> None:
+        self._sync_engine = sync_engine
+        self._semaphore = semaphore
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._sync_engine, name)
+
+    async def sync_changed_files(self, *args: Any, **kwargs: Any) -> Any:
+        async with self._semaphore:
+            return await self._sync_engine.sync_changed_files(*args, **kwargs)
+
+
 class WatcherRebindError(Exception):
     """Raised when a watcher rebind cannot proceed or fails atomically."""
 
@@ -1082,7 +1097,7 @@ class RuntimeJobAdapter:
         ``start_singleton=True`` additionally seeds the legacy ``file_watcher``
         singleton for the first project so probe compatibility is maintained.
         """
-        sync_engine = self.sync
+        sync_engine = _SemaphoreBoundSyncEngine(self.sync, semaphore)
         project = binding.project
         project_id = str(getattr(project, "id", "") or "")
         paths = binding.paths
@@ -1111,13 +1126,13 @@ class RuntimeJobAdapter:
                     worknotes_dir=worknotes_dir,
                 )
 
-        # Create a supervisor task that drives the watcher lifecycle and respects
-        # the shared semaphore for sync concurrency.
+        # Create a supervisor task that drives the watcher lifecycle. Sync
+        # concurrency is enforced by the engine proxy passed to the registry.
         async def _project_watcher_task() -> None:
-            """Supervisor task: keeps the registry watcher alive and semaphore-gated."""
+            """Supervisor task: keeps the registry watcher alive."""
             # The actual watch loop already runs inside file_watcher_registry's
-            # FileWatcher task.  This supervisor task gates sync calls via the
-            # shared semaphore and remains alive as long as the registry entry exists.
+            # FileWatcher task. The shared semaphore wraps its sync engine and
+            # remains held only while a sync call is active.
             # On exception, it propagates so the done_callback can quarantine and restart.
             entry = file_watcher_registry._entries.get(project_id)
             if entry is None:
