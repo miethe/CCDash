@@ -295,7 +295,12 @@ class OfflineBackendIsolationTests(unittest.IsolatedAsyncioTestCase):
         self._orig_cfg_backend = config.DB_BACKEND
         self._orig_env = {
             k: os.environ.get(k)
-            for k in ("CCDASH_DB_BACKEND", "CCDASH_DB_PATH", "CCDASH_DATABASE_URL")
+            for k in (
+                "CCDASH_DB_BACKEND",
+                "CCDASH_DB_PATH",
+                "CCDASH_DATABASE_URL",
+                "HOME",
+            )
         }
 
     async def asyncTearDown(self) -> None:
@@ -317,6 +322,11 @@ class OfflineBackendIsolationTests(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as tmp_dir:
             tmp_root = Path(tmp_dir)
             _, projects_json, _ = _build_temp_workspace(tmp_root)
+            # Persistent offline storage is rooted at Path.home(); keep this
+            # integration test inside its temporary workspace as well.
+            offline_home = tmp_root / "home"
+            offline_home.mkdir()
+            os.environ["HOME"] = str(offline_home)
 
             # Reproduce the operative laptop config that caused the incident. The
             # URL is unroutable on purpose: if isolation regresses, this test
@@ -328,7 +338,7 @@ class OfflineBackendIsolationTests(unittest.IsolatedAsyncioTestCase):
             config.DB_BACKEND = "postgres"
             config.DATABASE_URL = os.environ["CCDASH_DATABASE_URL"]
 
-            offline_db = tmp_root / "offline-cache.db"
+            offline_db = offline_home / ".ccdash" / "offline-cache.db"
             config.DB_PATH = offline_db
             os.environ["CCDASH_DB_PATH"] = str(offline_db)
 
