@@ -71,7 +71,9 @@ SYNTHETIC_SESSION_STEM = "synthetic-session"
 NOISE_SESSION_STEM = "noise-session"
 
 # The Python interpreter for the venv used by this project.
-VENV_PYTHON = str(REPO_ROOT / "backend" / ".venv" / "bin" / "python")
+# Use the interpreter running pytest so subprocess coverage works in both
+# repository-managed virtualenvs and externally managed development envs.
+VENV_PYTHON = sys.executable
 
 # Attempt to import jsonschema; fall back to manual validation if absent.
 try:
